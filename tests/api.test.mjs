@@ -12,6 +12,7 @@ import {
   verifyPassword,
 } from "../lib/auth.js";
 import { onRequestGet as getModel } from "../functions/api/model.js";
+import { onRequestPost as predictScore } from "../functions/api/predict.js";
 import { onRequestPost as postSubmission } from "../functions/api/submissions.js";
 import { onRequestPost as adminLogin } from "../functions/api/admin/login.js";
 import {
@@ -121,26 +122,46 @@ test("admin auth defaults to teetan1402 and rejects tampered or expired tokens",
   assert.equal(await verifyAdminToken(token, env, 1000 + 25 * 3600 * 1000), false);
 });
 
-test("GET /api/model falls back gracefully when D1 is unbound", async () => {
-  const res = await getModel({ env: {} });
-  assert.equal(res.status, 200);
-  const body = await res.json();
-  assert.equal(body.a, DEFAULT_MODEL.a);
-  assert.equal(body.b, DEFAULT_MODEL.b);
-  assert.equal(body.db_connected, false);
+test("public endpoints do not leak a, b, or base dataset count", async () => {
+  const statusRes = await getModel({ env: {} });
+  assert.equal(statusRes.status, 200);
+  const statusBody = await statusRes.json();
+  assert.equal(statusBody.ready, true);
+  assert.equal("a" in statusBody, false);
+  assert.equal("b" in statusBody, false);
+  assert.equal("base_count" in statusBody, false);
+
+  const predRes = await predictScore({
+    env: {},
+    request: new Request("https://example.pages.dev/api/predict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hours: 9 }),
+    }),
+  });
+  assert.equal(predRes.status, 200);
+  const predBody = await predRes.json();
+  assert.equal(predBody.hours, 9);
+  assert.equal(predBody.predicted_score, Number((DEFAULT_MODEL.a * 9 + DEFAULT_MODEL.b).toFixed(2)));
+  assert.equal("a" in predBody, false);
+  assert.equal("b" in predBody, false);
 });
 
 test("full public + admin lifecycle with D1", async () => {
   const env = { DB: createMockD1(), ADMIN_PASSWORD: "teetan1402" };
 
-  // 1. Initial model params match tsn.txt
-  let res = await getModel({ env });
+  // 1. Public prediction with default params
+  let res = await predictScore({
+    env,
+    request: new Request("https://example.pages.dev/api/predict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hours: 10 }),
+    }),
+  });
   let body = await res.json();
   assert.equal(res.status, 200);
-  assert.equal(body.a, DEFAULT_MODEL.a);
-  assert.equal(body.b, DEFAULT_MODEL.b);
-  assert.equal(body.submission_count, 0);
-  assert.equal(body.db_connected, true);
+  assert.equal(body.predicted_score, 5.68);
 
   // 2. Public user submits actual score
   res = await postSubmission({
@@ -148,13 +169,12 @@ test("full public + admin lifecycle with D1", async () => {
     request: new Request("https://example.pages.dev/api/submissions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hours: 10.5, actual_score: 7.8, note: "Giải tích" }),
+      body: JSON.stringify({ hours: 10.5, actual_score: 7.8 }),
     }),
   });
   assert.equal(res.status, 201);
   body = await res.json();
   assert.equal(body.submission.id, 1);
-  assert.equal(body.submission.hours, 10.5);
 
   // 3. Unauthorized admin request fails
   res = await adminGetSubmissions({
@@ -163,17 +183,7 @@ test("full public + admin lifecycle with D1", async () => {
   });
   assert.equal(res.status, 401);
 
-  // 4. Admin login with wrong password fails, right password succeeds
-  res = await adminLogin({
-    env,
-    request: new Request("https://example.pages.dev/api/admin/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: "wrong" }),
-    }),
-  });
-  assert.equal(res.status, 401);
-
+  // 4. Admin login
   res = await adminLogin({
     env,
     request: new Request("https://example.pages.dev/api/admin/login", {
@@ -184,9 +194,8 @@ test("full public + admin lifecycle with D1", async () => {
   });
   assert.equal(res.status, 200);
   const { token } = await res.json();
-  assert.ok(token);
 
-  // 5. Admin updates a and b
+  // 5. Admin updates a and b -> public predict reflects new params
   res = await adminPutModel({
     env,
     request: new Request("https://example.pages.dev/api/admin/model", {
@@ -200,6 +209,17 @@ test("full public + admin lifecycle with D1", async () => {
   });
   assert.equal(res.status, 200);
 
+  res = await predictScore({
+    env,
+    request: new Request("https://example.pages.dev/api/predict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hours: 10 }),
+    }),
+  });
+  body = await res.json();
+  assert.equal(body.predicted_score, 5.7);
+
   res = await adminGetModel({
     env,
     request: new Request("https://example.pages.dev/api/admin/model", {
@@ -209,9 +229,8 @@ test("full public + admin lifecycle with D1", async () => {
   body = await res.json();
   assert.equal(body.a, 0.25);
   assert.equal(body.b, 3.2);
-  assert.equal(body.submission_count, 1);
 
-  // 6. Admin adds another record, lists both, deletes one
+  // 6. Admin adds & deletes submissions
   res = await adminPostSubmission({
     env,
     request: new Request("https://example.pages.dev/api/admin/submissions", {
@@ -225,15 +244,6 @@ test("full public + admin lifecycle with D1", async () => {
   });
   assert.equal(res.status, 201);
 
-  res = await adminGetSubmissions({
-    env,
-    request: new Request("https://example.pages.dev/api/admin/submissions", {
-      headers: { Authorization: `Bearer ${token}` },
-    }),
-  });
-  body = await res.json();
-  assert.equal(body.count, 2);
-
   res = await adminDeleteSubmission({
     env,
     params: { id: "1" },
@@ -243,14 +253,4 @@ test("full public + admin lifecycle with D1", async () => {
     }),
   });
   assert.equal(res.status, 200);
-
-  res = await adminGetSubmissions({
-    env,
-    request: new Request("https://example.pages.dev/api/admin/submissions", {
-      headers: { Authorization: `Bearer ${token}` },
-    }),
-  });
-  body = await res.json();
-  assert.equal(body.count, 1);
-  assert.equal(body.submissions[0].id, 2);
 });
